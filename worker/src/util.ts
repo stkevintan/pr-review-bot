@@ -17,6 +17,7 @@ export interface WorkerEnvVars {
   ADMIN_TOKEN?: string;
   ADMIN_USERS?: string;
   ADMIN_ENABLED?: string;
+  ADMIN_ENCRYPTION_KEY?: string;
   GITHUB_OAUTH_CLIENT_ID?: string;
   GITHUB_OAUTH_CLIENT_SECRET?: string;
   SETUP_ENABLED?: string;
@@ -79,10 +80,27 @@ export function checkLevel(env: WorkerEnvVars): CheckLevel {
   return env.CHECK_MODE === 'strict' ? 'strict' : 'info';
 }
 
+export const AI_SECRET_KEYS = [
+  'ANTHROPIC_API_KEY',
+  'OPENAI_API_KEY',
+  'GOOGLE_GENERATIVE_AI_API_KEY',
+  'MODEL_API_KEY',
+] as const;
+export type AiSecretKey = (typeof AI_SECRET_KEYS)[number];
+
+export const AI_BASE_URL_KEYS = [
+  'ANTHROPIC_BASE_URL',
+  'OPENAI_BASE_URL',
+  'GOOGLE_BASE_URL',
+  'MODEL_BASE_URL',
+] as const;
+export type AiBaseUrlKey = (typeof AI_BASE_URL_KEYS)[number];
+
 export interface WorkerSettings {
   bot: string;
   command: string;
   authors: string[];
+  adminUsers: string[];
   api: string;
   provider: string;
   appId: string;
@@ -95,34 +113,80 @@ export interface WorkerSettings {
 export interface RuntimeSettingsOverrides {
   CHECK?: CheckLevel;
   REVIEW_AUTHORS?: string;
+  ADMIN_USERS?: string;
   DIAGRAMS?: 'on' | 'off';
   DIAGRAM_BRANCH?: string;
   PROVIDER?: string;
   NOTIFY_WEBHOOK?: string;
+  ANTHROPIC_BASE_URL?: string;
+  OPENAI_BASE_URL?: string;
+  GOOGLE_BASE_URL?: string;
+  MODEL_BASE_URL?: string;
 }
 
 export interface EffectiveAdminSettings {
   CHECK: CheckLevel;
   REVIEW_AUTHORS: string;
+  ADMIN_USERS: string;
   DIAGRAMS: 'on' | 'off';
   DIAGRAM_BRANCH: string;
   PROVIDER: string;
   NOTIFY_WEBHOOK: string;
+  ANTHROPIC_BASE_URL: string;
+  OPENAI_BASE_URL: string;
+  GOOGLE_BASE_URL: string;
+  MODEL_BASE_URL: string;
 }
 
 export const OVERRIDE_KEYS = [
   'CHECK',
   'REVIEW_AUTHORS',
+  'ADMIN_USERS',
   'DIAGRAMS',
   'DIAGRAM_BRANCH',
   'PROVIDER',
   'NOTIFY_WEBHOOK',
+  'ANTHROPIC_BASE_URL',
+  'OPENAI_BASE_URL',
+  'GOOGLE_BASE_URL',
+  'MODEL_BASE_URL',
 ] as const;
 
 const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\[bot\])?$/;
+const ADMIN_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
 const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const WORKFLOW_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const REF_RE = /^[A-Za-z0-9._/-]{1,128}$/;
+
+export function parseAdminUserLogins(raw: unknown): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of list(raw)) {
+    const lower = item.toLowerCase();
+    if (!ADMIN_LOGIN_RE.test(lower) || seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(lower);
+  }
+  return out;
+}
+
+export function validateAdminUsers(raw: unknown): string {
+  const items = list(raw);
+  if (items.length > 100) throw new Error('ADMIN_USERS supports at most 100 logins');
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    const lower = item.toLowerCase();
+    if (!ADMIN_LOGIN_RE.test(lower)) {
+      throw new Error(`Invalid GitHub login in ADMIN_USERS: "${item}" (only standard GitHub user logins are allowed)`);
+    }
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      out.push(lower);
+    }
+  }
+  return out.join(', ');
+}
 
 export function validateReviewAuthors(raw: unknown): string {
   const items = list(raw);
@@ -159,23 +223,43 @@ function isBlockedWebhookHost(hostname: string): boolean {
   return false;
 }
 
-export function validateNotifyWebhook(raw: unknown): string {
+function validateHttpsEndpoint(field: string, raw: unknown): string {
   const trimmed = String(raw ?? '').trim();
   if (!trimmed) return '';
   if (trimmed.length > 2048 || /[\x00-\x1f\x7f]/.test(trimmed)) {
-    throw new Error('NOTIFY_WEBHOOK must be a valid HTTPS URL (max 2048 chars)');
+    throw new Error(`${field} must be a valid HTTPS URL (max 2048 chars)`);
   }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error('NOTIFY_WEBHOOK must be a valid HTTPS URL');
+    throw new Error(`${field} must be a valid HTTPS URL`);
   }
   if (parsed.protocol !== 'https:') {
-    throw new Error('NOTIFY_WEBHOOK must use https://');
+    throw new Error(`${field} must use https://`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${field} must not embed credentials in the URL`);
   }
   if (!parsed.hostname || isBlockedWebhookHost(parsed.hostname)) {
-    throw new Error('NOTIFY_WEBHOOK cannot target localhost or private/link-local addresses');
+    throw new Error(`${field} cannot target localhost or private/link-local addresses`);
+  }
+  return trimmed;
+}
+
+export function validateNotifyWebhook(raw: unknown): string {
+  return validateHttpsEndpoint('NOTIFY_WEBHOOK', raw);
+}
+
+export function validateAiBaseUrl(field: AiBaseUrlKey, raw: unknown): string {
+  return validateHttpsEndpoint(field, raw);
+}
+
+export function validateAiSecretValue(field: AiSecretKey, raw: unknown): string {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) throw new Error(`${field} cannot be empty`);
+  if (trimmed.length > 4096 || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error(`${field} must be 1–4096 printable characters with no control characters`);
   }
   return trimmed;
 }
@@ -286,10 +370,15 @@ export function envDefaultsSnapshot(env: WorkerEnvVars): EffectiveAdminSettings 
   return {
     CHECK: check,
     REVIEW_AUTHORS: logins(env.REVIEW_AUTHORS).join(', '),
+    ADMIN_USERS: parseAdminUserLogins(env.ADMIN_USERS).join(', '),
     DIAGRAMS: diagrams ? 'on' : 'off',
     DIAGRAM_BRANCH: diagramBranch,
     PROVIDER: normalizeProviderForCompare(env.PROVIDER || '{"type":"worker"}'),
     NOTIFY_WEBHOOK: String(env.NOTIFY_WEBHOOK || '').trim(),
+    ANTHROPIC_BASE_URL: String(env.ANTHROPIC_BASE_URL || '').trim(),
+    OPENAI_BASE_URL: String(env.OPENAI_BASE_URL || '').trim(),
+    GOOGLE_BASE_URL: String(env.GOOGLE_BASE_URL || '').trim(),
+    MODEL_BASE_URL: String(env.MODEL_BASE_URL || '').trim(),
   };
 }
 
@@ -304,6 +393,9 @@ export function sanitizeStoredOverrides(raw: unknown): RuntimeSettingsOverrides 
   if (typeof obj.REVIEW_AUTHORS === 'string') {
     try { out.REVIEW_AUTHORS = validateReviewAuthors(obj.REVIEW_AUTHORS); } catch {}
   }
+  if (typeof obj.ADMIN_USERS === 'string') {
+    try { out.ADMIN_USERS = validateAdminUsers(obj.ADMIN_USERS); } catch {}
+  }
   if (obj.DIAGRAMS === 'on' || obj.DIAGRAMS === 'off') {
     out.DIAGRAMS = obj.DIAGRAMS;
   }
@@ -315,6 +407,11 @@ export function sanitizeStoredOverrides(raw: unknown): RuntimeSettingsOverrides 
   }
   if (typeof obj.NOTIFY_WEBHOOK === 'string') {
     try { out.NOTIFY_WEBHOOK = validateNotifyWebhook(obj.NOTIFY_WEBHOOK); } catch {}
+  }
+  for (const key of AI_BASE_URL_KEYS) {
+    if (typeof obj[key] === 'string') {
+      try { out[key] = validateAiBaseUrl(key, obj[key]); } catch {}
+    }
   }
   return out;
 }
@@ -353,6 +450,21 @@ export function mergeValidatedOverrides(
         const v = validateReviewAuthors(patch.REVIEW_AUTHORS);
         if (v === defaults.REVIEW_AUTHORS) delete next.REVIEW_AUTHORS;
         else next.REVIEW_AUTHORS = v;
+      }
+    }
+  }
+
+  if ('ADMIN_USERS' in patch) {
+    if (patch.ADMIN_USERS === null) delete next.ADMIN_USERS;
+    else {
+      const rawItems = list(patch.ADMIN_USERS);
+      const rawNorm = rawItems.map(s => s.toLowerCase()).join(', ');
+      if (rawNorm === defaults.ADMIN_USERS && rawItems.every(s => ADMIN_LOGIN_RE.test(s.toLowerCase()))) {
+        delete next.ADMIN_USERS;
+      } else {
+        const v = validateAdminUsers(patch.ADMIN_USERS);
+        if (v === defaults.ADMIN_USERS) delete next.ADMIN_USERS;
+        else next.ADMIN_USERS = v;
       }
     }
   }
@@ -408,6 +520,20 @@ export function mergeValidatedOverrides(
     }
   }
 
+  for (const key of AI_BASE_URL_KEYS) {
+    if (!(key in patch)) continue;
+    if (patch[key] === null) delete next[key];
+    else {
+      const trimmed = String(patch[key] ?? '').trim();
+      if (trimmed === defaults[key]) delete next[key];
+      else {
+        const v = validateAiBaseUrl(key, trimmed);
+        if (v === defaults[key]) delete next[key];
+        else next[key] = v;
+      }
+    }
+  }
+
   return next;
 }
 
@@ -420,6 +546,7 @@ export function settings(env: WorkerEnvVars, overrides?: RuntimeSettingsOverride
     bot: eff.BOT_SLUG,
     command: `@${eff.BOT_SLUG} review`,
     authors: logins(eff.REVIEW_AUTHORS),
+    adminUsers: parseAdminUserLogins(eff.ADMIN_USERS),
     api: eff.GITHUB_API || 'https://api.github.com',
     provider: eff.PROVIDER || '{"type":"worker"}',
     appId: String(eff.GITHUB_APP_ID || ''),

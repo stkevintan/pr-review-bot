@@ -89,6 +89,14 @@ test('the worker provider is unavailable without a model key; default tree is th
   assert.equal(await buildProvider({ type: 'worker' }, hub).offer(makeTask()), 'unavailable');
   assert.equal(await buildProvider({ type: 'github-actions', repo: 'me/r' }, fakeHub({ actionsFail: true })).offer(makeTask()), 'unavailable');
   assert.throws(() => buildProvider({ type: 'nope' }, hub), /unknown provider/);
+
+  // In-Worker provider uses hub.modelEnv() overrides (e.g. /admin encrypted keys) when env has no key
+  const overrideHub = fakeHub({ apiKey: '' });
+  overrideHub.modelEnv = () => ({ OPENAI_API_KEY: 'sk-override' });
+  assert.equal(
+    await buildProvider({ type: 'worker', model: 'openai:gpt-5' }, overrideHub).offer(makeTask()),
+    'assigned',
+  );
 });
 
 test('graphqlAuthorAllowed strips only a literal [bot] suffix', () => {

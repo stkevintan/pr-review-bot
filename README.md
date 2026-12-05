@@ -193,7 +193,8 @@ npx wrangler deploy
 | `ADMIN_TOKEN` | optional Cloudflare Secret: dedicated password for the built-in `/admin` panel. When unset, `/admin` uses `RUNNER_TOKEN`. |
 | `GITHUB_OAUTH_CLIENT_ID` | optional: your GitHub App's Client ID to enable **Sign in with GitHub** on `/admin` (reuses the same GitHub App — no separate OAuth App needed). |
 | `GITHUB_OAUTH_CLIENT_SECRET` | optional Cloudflare Secret: your GitHub App's Client Secret for `/admin` GitHub OAuth sign-in. |
-| `ADMIN_USERS` | optional: comma-separated GitHub usernames allowed to sign in to `/admin` via GitHub OAuth (fail-closed — OAuth sign-in stays disabled when empty). |
+| `ADMIN_USERS` | optional: comma-separated GitHub usernames allowed to sign in to `/admin` via GitHub OAuth (fail-closed — OAuth sign-in stays disabled when empty). Can also be updated live in `/admin` Runtime Settings. |
+| `ADMIN_ENCRYPTION_KEY` | optional Cloudflare Secret: dedicated key used to derive the AES-256-GCM key for AI API keys saved in `/admin` (defaults to deriving from `GITHUB_APP_PRIVATE_KEY` / other Worker root secrets via HKDF-SHA256). |
 | `ADMIN_ENABLED` | optional: set `"off"` to disable `/admin` completely (returns `404`). |
 
 ### Built-in `/admin` Settings & Status Panel
@@ -201,9 +202,10 @@ npx wrangler deploy
 Once `RUNNER_TOKEN`, `ADMIN_TOKEN`, or GitHub OAuth (`GITHUB_OAUTH_CLIENT_ID` + `GITHUB_OAUTH_CLIENT_SECRET` + `ADMIN_USERS`) is configured, open `https://<your-worker-url>/admin` to manage your deployment directly from the Worker:
 
 - **Token or GitHub OAuth sign-in**: sign in with `RUNNER_TOKEN`/`ADMIN_TOKEN`, or click **Sign in with GitHub** using your existing GitHub App (register `https://<your-worker-url>/admin/oauth/callback` as the App's Callback URL — `/setup` pre-registers this automatically — and list allowed logins in `ADMIN_USERS`). No repo OAuth scopes are requested; the short-lived token is used once for `GET /user` and discarded immediately.
-- **Live runtime settings (stored in Durable Object SQLite, no redeploy needed)**: change `CHECK`, `REVIEW_AUTHORS`, `DIAGRAMS`, `DIAGRAM_BRANCH`, `NOTIFY_WEBHOOK`, and `PROVIDER` (with presets & JSON validation), or reset back to `wrangler.jsonc` defaults anytime. Fields matching your env defaults remain inherited automatically.
+- **Live runtime settings (stored in Durable Object SQLite, no redeploy needed)**: change `CHECK`, `REVIEW_AUTHORS`, `DIAGRAMS`, `DIAGRAM_BRANCH`, `ADMIN_USERS` (with anti-lockout protection so GitHub OAuth admins cannot remove themselves), `NOTIFY_WEBHOOK`, and `PROVIDER` (with presets & JSON validation), or reset back to `wrangler.jsonc` defaults anytime. Fields matching your env defaults remain inherited automatically.
+- **AI Providers (Vercel AI SDK)**: configure write-only API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, `MODEL_API_KEY`) and optional HTTPS `*_BASE_URL` overrides (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `GOOGLE_BASE_URL`, `MODEL_BASE_URL`) for in-Worker reviews directly from `/admin`. Keys are encrypted at rest with **AES-256-GCM + HKDF-SHA256** in Durable Object SQLite, never echoed back to the browser, and can be individually cleared to fall back to Cloudflare Worker Secrets.
 - **Live operations dashboard**: inspect task counts, connected WebSocket runners, booting warm-pool workers, recent review tasks, and trigger `Reconcile` in one click.
-- **Zero secret leakage**: GitHub App keys, webhook secrets, OAuth secrets, tokens, and AI API keys stay strictly in Cloudflare Secrets — `/admin` only displays configured/not-set indicators. Sessions use `HttpOnly; Secure; SameSite=Lax` HMAC cookies + same-origin checks + CSRF tokens + CSP nonces; rotating your Worker secret or removing a user from `ADMIN_USERS` invalidates affected sessions immediately.
+- **Root secret isolation**: `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET`, `RUNNER_TOKEN`, `ADMIN_TOKEN`, and `GITHUB_OAUTH_CLIENT_SECRET` stay strictly in Cloudflare Worker Secrets — `/admin` only displays configured/not-set indicators. Sessions use `HttpOnly; Secure; SameSite=Lax` HMAC cookies + same-origin checks + CSRF tokens + CSP nonces; rotating your Worker secret or removing a user from `ADMIN_USERS` invalidates affected sessions immediately.
 
 `PROVIDER` examples:
 

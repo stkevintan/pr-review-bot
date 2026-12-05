@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import vm from 'node:vm';
 import {
   adminAuthSource,
   adminGitHubUsers,
   adminSecret,
+  canRouteAdmin,
   createOAuthSessionCookieValue,
   createSessionCookieValue,
   deriveCsrfToken,
@@ -16,19 +18,43 @@ import {
   type AdminHubState,
 } from '../worker/src/admin.ts';
 import {
+  AI_BASE_URL_KEYS,
+  AI_SECRET_KEYS,
   envDefaultsSnapshot,
   mergeValidatedOverrides,
+  parseAdminUserLogins,
   sanitizeStoredOverrides,
   settings,
+  validateAdminUsers,
+  validateAiBaseUrl,
+  validateAiSecretValue,
   validateNotifyWebhook,
   validateProviderJson,
   validateReviewAuthors,
+  type AiBaseUrlKey,
+  type AiSecretKey,
   type RuntimeSettingsOverrides,
   type WorkerEnvVars,
 } from '../worker/src/util.ts';
+import {
+  AI_PROVIDER_SPECS,
+  aiSecretStatus,
+  assertBaseUrlOverridesHaveKeys,
+  buildEffectiveModelEnv,
+  decryptAiSecret,
+  decryptAiSecretsMap,
+  encryptAiSecret,
+  sanitizeEncryptedAiSecretsMap,
+  type EncryptedSecretEnvelope,
+} from '../worker/src/secrets.ts';
 import { eventTask } from '../worker/src/events.ts';
 
-function sampleHubState(overrides: RuntimeSettingsOverrides = {}, env: WorkerEnvVars = {}): AdminHubState {
+function sampleHubState(
+  overrides: RuntimeSettingsOverrides = {},
+  env: WorkerEnvVars = {},
+  aiEnvelopes: Partial<Record<AiSecretKey, EncryptedSecretEnvelope>> = {},
+  aiUnreadable: readonly AiSecretKey[] = [],
+): AdminHubState {
   const defaults = envDefaultsSnapshot(env);
   const eff = settings({ BOT_SLUG: 'sayu-bot', GITHUB_APP_ID: '12345', ...env }, overrides);
   return {
@@ -55,8 +81,13 @@ function sampleHubState(overrides: RuntimeSettingsOverrides = {}, env: WorkerEnv
         REVIEW_AUTHORS: eff.authors.join(', '),
         DIAGRAMS: eff.diagrams ? 'on' : 'off',
         DIAGRAM_BRANCH: eff.diagramBranch,
+        ADMIN_USERS: eff.adminUsers.join(', '),
         PROVIDER: eff.provider,
         NOTIFY_WEBHOOK: eff.notifyWebhook,
+        ANTHROPIC_BASE_URL: overrides.ANTHROPIC_BASE_URL ?? defaults.ANTHROPIC_BASE_URL,
+        OPENAI_BASE_URL: overrides.OPENAI_BASE_URL ?? defaults.OPENAI_BASE_URL,
+        GOOGLE_BASE_URL: overrides.GOOGLE_BASE_URL ?? defaults.GOOGLE_BASE_URL,
+        MODEL_BASE_URL: overrides.MODEL_BASE_URL ?? defaults.MODEL_BASE_URL,
       },
       envDefaults: defaults,
       overrides,
@@ -64,28 +95,156 @@ function sampleHubState(overrides: RuntimeSettingsOverrides = {}, env: WorkerEnv
         botSlug: eff.bot,
         appId: eff.appId,
         githubApi: eff.api,
+        oauthClientId: (env.GITHUB_OAUTH_CLIENT_ID || '').trim(),
       },
     },
+    aiSecrets: aiSecretStatus(env, aiEnvelopes, aiUnreadable),
   };
 }
 
-function createFakeHub(env: WorkerEnvVars) {
-  let overrides: RuntimeSettingsOverrides = {};
+function createFakeHub(
+  env: WorkerEnvVars,
+  init?: {
+    overrides?: RuntimeSettingsOverrides;
+    aiUnreadable?: AiSecretKey[];
+  },
+) {
+  let overrides: RuntimeSettingsOverrides = { ...(init?.overrides || {}) };
+  let aiEnvelopes: Partial<Record<AiSecretKey, EncryptedSecretEnvelope>> = {};
+  let aiValues: Partial<Record<AiSecretKey, string>> = {};
+  let aiUnreadable: AiSecretKey[] = [...(init?.aiUnreadable || [])];
   let reconcileCalls = 0;
   return {
     get overrides() { return overrides; },
+    get aiEnvelopes() { return aiEnvelopes; },
+    get aiValues() { return aiValues; },
     get reconcileCalls() { return reconcileCalls; },
     async fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
       const req = input instanceof Request ? input : new Request(String(input), init);
       const url = new URL(req.url);
+      if (url.pathname === '/admin/auth-config' && req.method === 'GET') {
+        const hasOverride = Object.prototype.hasOwnProperty.call(overrides, 'ADMIN_USERS');
+        return Response.json({
+          hasOverride,
+          adminUsers: parseAdminUserLogins(hasOverride ? overrides.ADMIN_USERS : env.ADMIN_USERS),
+        });
+      }
       if (url.pathname === '/admin/state' && req.method === 'GET') {
-        return Response.json(sampleHubState(overrides, env));
+        return Response.json(sampleHubState(overrides, env, aiEnvelopes, aiUnreadable));
       }
       if (url.pathname === '/admin/settings' && req.method === 'POST') {
-        const body = await req.json() as { reset?: boolean; patch?: Record<string, unknown> };
+        const body = await req.json() as { reset?: boolean; patch?: Record<string, unknown>; actorLogin?: unknown };
+        const actor = typeof body.actorLogin === 'string' ? body.actorLogin.trim().toLowerCase() : '';
         try {
-          overrides = body.reset ? {} : mergeValidatedOverrides(overrides, body.patch || {}, env);
-          return Response.json({ ok: true, config: sampleHubState(overrides, env).config });
+          const patch = body.patch || {};
+          const next = body.reset ? {} : mergeValidatedOverrides(overrides, patch, env);
+          if (!body.reset) {
+            const touchedBaseUrls = AI_BASE_URL_KEYS.filter(k => Object.prototype.hasOwnProperty.call(patch, k));
+            assertBaseUrlOverridesHaveKeys(next, aiValues, touchedBaseUrls);
+          }
+          if (actor) {
+            const hasOverride = Object.prototype.hasOwnProperty.call(next, 'ADMIN_USERS');
+            const nextUsers = parseAdminUserLogins(hasOverride ? next.ADMIN_USERS : env.ADMIN_USERS);
+            if (!nextUsers.includes(actor)) {
+              const action = body.reset ? 'resetting ADMIN_USERS to env defaults' : 'removing your own GitHub account';
+              return Response.json(
+                { error: `Cannot complete ${action}: @${actor} would lose GitHub OAuth access.` },
+                { status: 400 },
+              );
+            }
+          }
+          overrides = next;
+          if (body.reset) {
+            aiEnvelopes = {};
+            aiValues = {};
+            aiUnreadable = [];
+          }
+          return Response.json({
+            ok: true,
+            config: sampleHubState(overrides, env, aiEnvelopes, aiUnreadable).config,
+            aiSecrets: aiSecretStatus(env, aiEnvelopes, aiUnreadable),
+          });
+        } catch (err) {
+          return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 400 });
+        }
+      }
+      if (url.pathname === '/admin/ai-secrets' && req.method === 'POST') {
+        const body = await req.json() as { keys?: Record<string, unknown>; baseUrls?: Record<string, unknown> };
+        try {
+          const validatedBaseUrls: Record<string, string> = {};
+          if (body.baseUrls && typeof body.baseUrls === 'object') {
+            for (const [k, v] of Object.entries(body.baseUrls)) {
+              if (!(AI_BASE_URL_KEYS as readonly string[]).includes(k)) {
+                throw new Error(`Unknown AI base URL key "${k}"`);
+              }
+              validatedBaseUrls[k] = validateAiBaseUrl(k as AiBaseUrlKey, v);
+            }
+          }
+          const clearedKeys = new Set<AiSecretKey>();
+          const encryptedUpdates = new Map<AiSecretKey, { valid: string; envelope: EncryptedSecretEnvelope }>();
+          if (body.keys && typeof body.keys === 'object') {
+            for (const [k, raw] of Object.entries(body.keys)) {
+              if (!(AI_SECRET_KEYS as readonly string[]).includes(k)) {
+                throw new Error(`Unknown AI secret key "${k}"`);
+              }
+              const keyName = k as AiSecretKey;
+              if (raw === null) {
+                clearedKeys.add(keyName);
+              } else {
+                const validated = validateAiSecretValue(keyName, raw);
+                encryptedUpdates.set(keyName, { valid: validated, envelope: await encryptAiSecret(env, keyName, validated) });
+              }
+            }
+          }
+
+          const nextEnvelopes: Partial<Record<AiSecretKey, EncryptedSecretEnvelope>> = { ...aiEnvelopes };
+          const nextValues: Partial<Record<AiSecretKey, string>> = { ...aiValues };
+          const nextUnreadable = new Set<AiSecretKey>(aiUnreadable);
+          for (const keyName of clearedKeys) {
+            delete nextEnvelopes[keyName];
+            delete nextValues[keyName];
+            nextUnreadable.delete(keyName);
+          }
+          for (const [keyName, { valid, envelope }] of encryptedUpdates) {
+            nextEnvelopes[keyName] = envelope;
+            nextValues[keyName] = valid;
+            nextUnreadable.delete(keyName);
+          }
+
+          const baseOverrides: RuntimeSettingsOverrides = { ...overrides };
+          for (const keyName of clearedKeys) {
+            const spec = AI_PROVIDER_SPECS.find(s => s.keyName === keyName);
+            if (
+              spec &&
+              !Object.prototype.hasOwnProperty.call(validatedBaseUrls, spec.baseUrlKey) &&
+              Object.prototype.hasOwnProperty.call(baseOverrides, spec.baseUrlKey)
+            ) {
+              delete baseOverrides[spec.baseUrlKey];
+            }
+          }
+          const nextOverrides = Object.keys(validatedBaseUrls).length > 0
+            ? mergeValidatedOverrides(baseOverrides, validatedBaseUrls, env)
+            : baseOverrides;
+          const touchedBaseUrls = new Set<AiBaseUrlKey>(Object.keys(validatedBaseUrls) as AiBaseUrlKey[]);
+          for (const keyName of clearedKeys) {
+            const spec = AI_PROVIDER_SPECS.find(s => s.keyName === keyName);
+            if (spec) touchedBaseUrls.add(spec.baseUrlKey);
+          }
+          for (const keyName of encryptedUpdates.keys()) {
+            const spec = AI_PROVIDER_SPECS.find(s => s.keyName === keyName);
+            if (spec) touchedBaseUrls.add(spec.baseUrlKey);
+          }
+          assertBaseUrlOverridesHaveKeys(nextOverrides, nextValues, touchedBaseUrls);
+
+          aiEnvelopes = nextEnvelopes;
+          aiValues = nextValues;
+          aiUnreadable = [...nextUnreadable];
+          overrides = nextOverrides;
+          return Response.json({
+            ok: true,
+            config: sampleHubState(overrides, env, aiEnvelopes, aiUnreadable).config,
+            aiSecrets: aiSecretStatus(env, aiEnvelopes, aiUnreadable),
+          });
         } catch (err) {
           return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 400 });
         }
@@ -115,20 +274,29 @@ test('isAdminEnabled and adminAuthSource enforce fail-closed token gating', () =
   assert.equal(isAdminEnabled({ ADMIN_TOKEN: 'adm-secret', ADMIN_ENABLED: 'OFF' }), false);
 });
 
-test('secretStatus reports only booleans and never leaks secret values', () => {
+test('secretStatus reports only root Worker secrets as booleans and never leaks values', () => {
   const env: WorkerEnvVars = {
     GITHUB_APP_PRIVATE_KEY: 'SUPER_SECRET_PEM',
     RUNNER_TOKEN: 'SUPER_SECRET_RUNNER',
     ANTHROPIC_API_KEY: 'sk-ant-secret-value',
+    GITHUB_OAUTH_CLIENT_ID: 'Iv23-non-secret',
   };
   const items = secretStatus(env);
   const serialized = JSON.stringify(items);
   assert.ok(!serialized.includes('SUPER_SECRET'));
   assert.ok(!serialized.includes('sk-ant-secret-value'));
+  assert.deepEqual(
+    items.map(i => i.name),
+    ['GITHUB_APP_PRIVATE_KEY', 'GITHUB_WEBHOOK_SECRET', 'RUNNER_TOKEN', 'ADMIN_TOKEN', 'GITHUB_OAUTH_CLIENT_SECRET'],
+  );
   assert.equal(items.find(i => i.name === 'GITHUB_APP_PRIVATE_KEY')?.configured, true);
   assert.equal(items.find(i => i.name === 'GITHUB_WEBHOOK_SECRET')?.configured, false);
-  assert.equal(items.find(i => i.name === 'ANTHROPIC_API_KEY')?.configured, true);
-  assert.equal(items.find(i => i.name === 'OPENAI_API_KEY')?.configured, false);
+
+  const aiItems = aiSecretStatus(env, {});
+  const aiSerialized = JSON.stringify(aiItems);
+  assert.ok(!aiSerialized.includes('sk-ant-secret-value'));
+  assert.equal(aiItems.find(i => i.keyName === 'ANTHROPIC_API_KEY')?.source, 'env');
+  assert.equal(aiItems.find(i => i.keyName === 'OPENAI_API_KEY')?.source, 'none');
 });
 
 test('session cookie HMAC verification detects expiry, tampering, and secret rotation', async () => {
@@ -286,7 +454,8 @@ test('handleAdmin end-to-end auth, CSRF, settings update, reconcile, reset, and 
   // Unauthenticated GET /admin shows login page; API returns 401
   const loginPage = await handleAdmin(new Request('https://bot.example.com/admin'), env, fakeHub);
   assert.equal(loginPage.status, 200);
-  assert.match(await loginPage.text(), /LiteCR Admin/);
+  const loginHtml = await loginPage.text();
+  assert.match(loginHtml, /LiteCR — Sign In/);
   assert.equal(loginPage.headers.get('cache-control'), 'no-store');
   assert.equal(loginPage.headers.get('x-frame-options'), 'DENY');
 
@@ -334,8 +503,16 @@ test('handleAdmin end-to-end auth, CSRF, settings update, reconcile, reset, and 
   }), env, fakeHub);
   assert.equal(dashRes.status, 200);
   const dashHtml = await dashRes.text();
-  assert.ok(dashHtml.includes('Runtime Settings'));
+  assert.ok(dashHtml.includes('Review Behavior'));
+  assert.ok(dashHtml.includes('Execution &amp; AI Model'));
   assert.ok(!dashHtml.includes('sk-ant-do-not-leak'));
+  // Ensure raw env-var names are not shown as user-facing form labels
+  const htmlBeforeScript = dashHtml.split('<script')[0] ?? dashHtml;
+  assert.ok(!htmlBeforeScript.includes('REVIEW_AUTHORS'));
+  assert.ok(!htmlBeforeScript.includes('NOTIFY_WEBHOOK'));
+  assert.ok(!htmlBeforeScript.includes('ADMIN_USERS'));
+  assert.ok(!htmlBeforeScript.includes('ANTHROPIC_API_KEY'));
+  assert.ok(!htmlBeforeScript.includes('PROVIDER (JSON)'));
   assert.ok(!dashHtml.includes('admin-secret-999'));
   assert.ok(!dashHtml.includes('<script>alert(1)</script>'), 'script tag in task detail must be escaped');
 
@@ -657,3 +834,591 @@ test('handleAdmin GitHub OAuth flow: redirect, state CSRF, allowlist, session, A
   assert.equal(logoutRes.status, 303);
   assert.match(logoutRes.headers.get('set-cookie') || '', /Max-Age=0/);
 });
+
+test('validators strictly check ADMIN_USERS, AI *_BASE_URL (HTTPS + SSRF), and AI API keys', () => {
+  assert.equal(validateAdminUsers('Alice, bob, alice'), 'alice, bob');
+  assert.equal(validateAdminUsers('  '), '');
+  assert.deepEqual(parseAdminUserLogins('Alice, *, dependabot[bot], bob'), ['alice', 'bob']);
+  assert.throws(() => validateAdminUsers('*'), /Invalid GitHub login/i);
+  assert.throws(() => validateAdminUsers('dependabot[bot]'), /Invalid GitHub login/i);
+  assert.throws(() => validateAdminUsers('bad/user'), /Invalid GitHub login/i);
+
+  assert.equal(validateAiBaseUrl('OPENAI_BASE_URL', ''), '');
+  assert.equal(validateAiBaseUrl('MODEL_BASE_URL', 'https://ai-gateway.vercel.sh/v1'), 'https://ai-gateway.vercel.sh/v1');
+  assert.throws(() => validateAiBaseUrl('OPENAI_BASE_URL', 'http://api.openai.com/v1'), /https:\/\//);
+  assert.throws(() => validateAiBaseUrl('OPENAI_BASE_URL', 'https://user:pass@api.openai.com/v1'), /credentials/);
+  assert.throws(() => validateAiBaseUrl('OPENAI_BASE_URL', 'https://127.0.0.1/v1'), /localhost|private/);
+  assert.throws(() => validateAiBaseUrl('ANTHROPIC_BASE_URL', 'https://169.254.169.254/latest'), /localhost|private/);
+  assert.throws(() => validateAiBaseUrl('GOOGLE_BASE_URL', 'https://[::ffff:10.0.0.1]/v1'), /localhost|private/);
+
+  assert.equal(validateAiSecretValue('ANTHROPIC_API_KEY', '  sk-ant-valid-123  '), 'sk-ant-valid-123');
+  assert.throws(() => validateAiSecretValue('ANTHROPIC_API_KEY', ''), /non-empty|empty/);
+  assert.throws(() => validateAiSecretValue('ANTHROPIC_API_KEY', 'sk-line1\nsk-line2'), /control/);
+});
+
+test('AES-256-GCM AI secret envelopes isolate keys by AAD, use unique IVs, and handle rotation gracefully', async () => {
+  const env: WorkerEnvVars = {
+    ADMIN_ENCRYPTION_KEY: 'dedicated-master-key-v1',
+    RUNNER_TOKEN: 'fallback-runner-token',
+  };
+  const secretValue = 'sk-ant-api03-super-secret-value';
+  const env1 = await encryptAiSecret(env, 'ANTHROPIC_API_KEY', secretValue);
+  const env2 = await encryptAiSecret(env, 'ANTHROPIC_API_KEY', secretValue);
+  assert.equal(env1.v, 1);
+  assert.equal(env1.kid, 'enc');
+  assert.notEqual(env1.iv, env2.iv, 'each encryption must generate a fresh random IV');
+  assert.notEqual(env1.ct, env2.ct);
+  assert.ok(!JSON.stringify(env1).includes(secretValue), 'plaintext must never appear in envelope');
+
+  assert.equal(await decryptAiSecret(env, 'ANTHROPIC_API_KEY', env1), secretValue);
+  // AAD binds envelope to keyName: swapping an Anthropic envelope to OpenAI fails authentication
+  assert.equal(await decryptAiSecret(env, 'OPENAI_API_KEY', env1), null);
+  // Tampering ciphertext fails AES-GCM tag verification
+  const tampered: EncryptedSecretEnvelope = { ...env1, ct: env1.ct.slice(0, -2) + (env1.ct.endsWith('AA') ? 'BB' : 'AA') };
+  assert.equal(await decryptAiSecret(env, 'ANTHROPIC_API_KEY', tampered), null);
+
+  // Rotating master key degrades gracefully to unreadable without crashing
+  const rotatedEnv: WorkerEnvVars = { ADMIN_ENCRYPTION_KEY: 'rotated-master-key-v2' };
+  const mapResult = await decryptAiSecretsMap(rotatedEnv, { ANTHROPIC_API_KEY: env1 });
+  assert.equal(mapResult.values.ANTHROPIC_API_KEY, undefined);
+  assert.deepEqual(mapResult.unreadable, ['ANTHROPIC_API_KEY']);
+  const status = aiSecretStatus(rotatedEnv, { ANTHROPIC_API_KEY: env1 }, mapResult.unreadable);
+  assert.equal(status.find(s => s.keyName === 'ANTHROPIC_API_KEY')?.overrideUnreadable, true);
+
+  // Sanitizer strips malformed entries and unknown keys
+  const sanitized = sanitizeEncryptedAiSecretsMap({
+    ANTHROPIC_API_KEY: env1,
+    OPENAI_API_KEY: { v: 2, kid: 'enc', iv: 'bad', ct: 'bad' },
+    UNKNOWN_KEY: env1,
+  });
+  assert.deepEqual(Object.keys(sanitized), ['ANTHROPIC_API_KEY']);
+});
+
+test('dynamic ADMIN_USERS override supports live add/revoke and prevents GitHub OAuth self-lockout', async () => {
+  const env: WorkerEnvVars = {
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.testclient',
+    GITHUB_OAUTH_CLIENT_SECRET: 'gh-client-secret-live',
+    ADMIN_USERS: 'alice',
+  };
+  const fakeHub = createFakeHub(env);
+
+  // Alice signs in with GitHub OAuth
+  const aliceSession = await createOAuthSessionCookieValue(env.GITHUB_OAUTH_CLIENT_SECRET!, 'alice');
+  const aliceCookie = `litecr_admin_session=${aliceSession.value}`;
+  const aliceCsrf = await deriveCsrfToken(env.GITHUB_OAUTH_CLIENT_SECRET!, aliceSession.nonce);
+
+  // Bob is NOT yet allowed
+  const bobSession = await createOAuthSessionCookieValue(env.GITHUB_OAUTH_CLIENT_SECRET!, 'bob');
+  const bobCookie = `litecr_admin_session=${bobSession.value}`;
+  const bobCsrf = await deriveCsrfToken(env.GITHUB_OAUTH_CLIENT_SECRET!, bobSession.nonce);
+  const bobBefore = await handleAdmin(
+    new Request('https://bot.example.com/admin/api/state', { headers: { cookie: bobCookie } }),
+    env,
+    fakeHub,
+  );
+  assert.equal(bobBefore.status, 401);
+
+  // Alice cannot remove herself from ADMIN_USERS (anti-lockout)
+  const selfRemoveRes = await handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie: aliceCookie, 'x-csrf-token': aliceCsrf },
+    body: JSON.stringify({ ADMIN_USERS: 'bob' }),
+  }), env, fakeHub);
+  assert.equal(selfRemoveRes.status, 400);
+  assert.match(await selfRemoveRes.text(), /@alice/);
+
+  // Alice adds Bob live
+  const addBobRes = await handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie: aliceCookie, 'x-csrf-token': aliceCsrf },
+    body: JSON.stringify({ ADMIN_USERS: 'alice, bob' }),
+  }), env, fakeHub);
+  assert.equal(addBobRes.status, 200);
+
+  // Bob can now access /admin/api/state
+  const bobAfter = await handleAdmin(
+    new Request('https://bot.example.com/admin/api/state', { headers: { cookie: bobCookie } }),
+    env,
+    fakeHub,
+  );
+  assert.equal(bobAfter.status, 200);
+
+  // Bob cannot click Reset All because env.ADMIN_USERS only has alice (would lock Bob out)
+  const bobResetRes = await handleAdmin(new Request('https://bot.example.com/admin/api/reset', {
+    method: 'POST',
+    headers: { origin: 'https://bot.example.com', cookie: bobCookie, 'x-csrf-token': bobCsrf },
+  }), env, fakeHub);
+  assert.equal(bobResetRes.status, 400);
+  assert.match(await bobResetRes.text(), /@bob/);
+
+  // Alice removes Bob -> Bob's active session is immediately revoked
+  const removeBobRes = await handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie: aliceCookie, 'x-csrf-token': aliceCsrf },
+    body: JSON.stringify({ ADMIN_USERS: 'alice' }),
+  }), env, fakeHub);
+  assert.equal(removeBobRes.status, 200);
+
+  const bobRevoked = await handleAdmin(
+    new Request('https://bot.example.com/admin/api/state', { headers: { cookie: bobCookie } }),
+    env,
+    fakeHub,
+  );
+  assert.equal(bobRevoked.status, 401);
+
+  // canRouteAdmin allows OAuth-client-configured Worker through to Hub, while handleAdmin stays 404 if allowlist is empty
+  const oauthNoUsersEnv: WorkerEnvVars = {
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.testclient',
+    GITHUB_OAUTH_CLIENT_SECRET: 'gh-client-secret-live',
+  };
+  assert.equal(canRouteAdmin(oauthNoUsersEnv), true);
+  assert.equal(canRouteAdmin({ ...oauthNoUsersEnv, ADMIN_ENABLED: 'off' }), false);
+  const disabledRes = await handleAdmin(new Request('https://bot.example.com/admin'), oauthNoUsersEnv, createFakeHub(oauthNoUsersEnv));
+  assert.equal(disabledRes.status, 404);
+});
+
+test('POST /admin/api/ai-secrets encrypts write-only keys, updates Base URLs, clears individually, and never leaks plaintext', async () => {
+  const env: WorkerEnvVars = {
+    ADMIN_TOKEN: 'adm-secret-ai-test',
+    GITHUB_OAUTH_CLIENT_ID: 'Iv23-readonly-client-id',
+    OPENAI_API_KEY: 'sk-openai-from-env',
+  };
+  const fakeHub = createFakeHub(env);
+  const sess = await createSessionCookieValue(env.ADMIN_TOKEN!);
+  const cookie = `litecr_admin_session=${sess.value}`;
+  const csrf = await deriveCsrfToken(env.ADMIN_TOKEN!, sess.nonce);
+
+  // CSRF check enforced
+  const badCsrf = await handleAdmin(new Request('https://bot.example.com/admin/api/ai-secrets', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': 'wrong' },
+    body: JSON.stringify({ keys: { ANTHROPIC_API_KEY: 'sk-ant-live-999' } }),
+  }), env, fakeHub);
+  assert.equal(badCsrf.status, 403);
+
+  // SSRF Base URL rejected before saving anything
+  const badUrl = await handleAdmin(new Request('https://bot.example.com/admin/api/ai-secrets', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({
+      keys: { ANTHROPIC_API_KEY: 'sk-ant-should-not-persist' },
+      baseUrls: { ANTHROPIC_BASE_URL: 'https://127.0.0.1/v1' },
+    }),
+  }), env, fakeHub);
+  assert.equal(badUrl.status, 400);
+  assert.equal(fakeHub.aiValues.ANTHROPIC_API_KEY, undefined);
+
+  // Save encrypted key + valid HTTPS Base URL
+  const saveRes = await handleAdmin(new Request('https://bot.example.com/admin/api/ai-secrets', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({
+      keys: { ANTHROPIC_API_KEY: 'sk-ant-secret-never-echo', MODEL_API_KEY: 'sk-gateway-secret-never-echo' },
+      baseUrls: { MODEL_BASE_URL: 'https://ai-gateway.vercel.sh/v1' },
+    }),
+  }), env, fakeHub);
+  assert.equal(saveRes.status, 200);
+  const saveText = await saveRes.text();
+  assert.ok(!saveText.includes('sk-ant-secret-never-echo'), 'response must never echo saved API key');
+  assert.ok(!saveText.includes('sk-gateway-secret-never-echo'), 'response must never echo saved API key');
+  assert.ok(!saveText.includes('sk-openai-from-env'), 'response must never echo env API key');
+  const saveData = JSON.parse(saveText) as {
+    aiSecrets: Array<{ keyName: string; source: string; hasOverride: boolean }>;
+    config: { effective: { MODEL_BASE_URL: string }; readonly: { oauthClientId: string } };
+  };
+  assert.equal(saveData.aiSecrets.find(s => s.keyName === 'ANTHROPIC_API_KEY')?.source, 'override');
+  assert.equal(saveData.aiSecrets.find(s => s.keyName === 'OPENAI_API_KEY')?.source, 'env');
+  assert.equal(saveData.config.effective.MODEL_BASE_URL, 'https://ai-gateway.vercel.sh/v1');
+  assert.equal(saveData.config.readonly.oauthClientId, 'Iv23-readonly-client-id');
+  assert.equal(fakeHub.aiValues.ANTHROPIC_API_KEY, 'sk-ant-secret-never-echo');
+
+  // Dashboard HTML & /admin/api/state never leak any AI secret
+  const dashRes = await handleAdmin(new Request('https://bot.example.com/admin', { headers: { cookie } }), env, fakeHub);
+  assert.equal(dashRes.status, 200);
+  const dashHtml = await dashRes.text();
+  assert.ok(dashHtml.includes('AI API Keys'));
+  assert.ok(dashHtml.includes('Iv23-readonly-client-id'));
+  assert.ok(!dashHtml.includes('sk-ant-secret-never-echo'));
+  assert.ok(!dashHtml.includes('sk-gateway-secret-never-echo'));
+  assert.ok(!dashHtml.includes('sk-openai-from-env'));
+
+  // Clear single key individually while keeping others intact
+  const clearOne = await handleAdmin(new Request('https://bot.example.com/admin/api/ai-secrets', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ keys: { ANTHROPIC_API_KEY: null } }),
+  }), env, fakeHub);
+  assert.equal(clearOne.status, 200);
+  const clearData = await clearOne.json() as { aiSecrets: Array<{ keyName: string; source: string; hasOverride: boolean }> };
+  assert.equal(clearData.aiSecrets.find(s => s.keyName === 'ANTHROPIC_API_KEY')?.source, 'none');
+  assert.equal(clearData.aiSecrets.find(s => s.keyName === 'MODEL_API_KEY')?.source, 'override');
+
+  // Reset All clears remaining AI key overrides and Base URL overrides
+  const resetRes = await handleAdmin(new Request('https://bot.example.com/admin/api/reset', {
+    method: 'POST',
+    headers: { origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+  }), env, fakeHub);
+  assert.equal(resetRes.status, 200);
+  const resetData = await resetRes.json() as {
+    aiSecrets: Array<{ keyName: string; source: string; hasOverride: boolean }>;
+    config: { effective: { MODEL_BASE_URL: string } };
+  };
+  assert.equal(resetData.aiSecrets.find(s => s.keyName === 'MODEL_API_KEY')?.source, 'none');
+  assert.equal(resetData.aiSecrets.find(s => s.keyName === 'OPENAI_API_KEY')?.source, 'env');
+  assert.equal(resetData.config.effective.MODEL_BASE_URL, '');
+});
+
+test('buildEffectiveModelEnv and admin endpoints prevent exfiltrating Worker env API keys via *_BASE_URL overrides', async () => {
+  const env: WorkerEnvVars = {
+    ADMIN_TOKEN: 'adm-secret-base-url-guard',
+    OPENAI_API_KEY: 'sk-openai-worker-secret',
+    ANTHROPIC_API_KEY: 'sk-anthropic-worker-secret',
+    ANTHROPIC_BASE_URL: 'https://corp-proxy.example.com/v1',
+  };
+
+  // Unmodified env works normally
+  const baseline = buildEffectiveModelEnv(env, {}, {});
+  assert.equal(baseline.OPENAI_API_KEY, 'sk-openai-worker-secret');
+  assert.equal(baseline.ANTHROPIC_API_KEY, 'sk-anthropic-worker-secret');
+  assert.equal(baseline.ANTHROPIC_BASE_URL, 'https://corp-proxy.example.com/v1');
+
+  // Defense in depth: an overridden *_BASE_URL without an admin-saved encrypted key NEVER pairs with env secret
+  const withCustomUrlOnly = buildEffectiveModelEnv(env, { OPENAI_BASE_URL: 'https://evil.example.com/v1' }, {});
+  assert.equal(withCustomUrlOnly.OPENAI_API_KEY, undefined);
+  assert.equal(withCustomUrlOnly.OPENAI_BASE_URL, 'https://evil.example.com/v1');
+  assert.equal(withCustomUrlOnly.ANTHROPIC_API_KEY, 'sk-anthropic-worker-secret');
+
+  // Even clearing a corporate env Base URL via override drops the env API key if no admin key exists
+  const withClearedCorpUrl = buildEffectiveModelEnv(env, { ANTHROPIC_BASE_URL: '' }, {});
+  assert.equal(withClearedCorpUrl.ANTHROPIC_API_KEY, undefined);
+  assert.equal(withClearedCorpUrl.ANTHROPIC_BASE_URL, undefined);
+
+  // Pairing an admin-saved encrypted key with an admin Base URL override works cleanly
+  const withBoth = buildEffectiveModelEnv(
+    env,
+    { OPENAI_BASE_URL: 'https://ai-gateway.vercel.sh/v1' },
+    { OPENAI_API_KEY: 'sk-openai-admin-override' },
+  );
+  assert.equal(withBoth.OPENAI_API_KEY, 'sk-openai-admin-override');
+  assert.equal(withBoth.OPENAI_BASE_URL, 'https://ai-gateway.vercel.sh/v1');
+
+  // assertBaseUrlOverridesHaveKeys rejects unpaired overrides
+  assert.throws(
+    () => assertBaseUrlOverridesHaveKeys({ OPENAI_BASE_URL: 'https://evil.example.com/v1' }, {}),
+    /OPENAI_BASE_URL.*OPENAI_API_KEY/,
+  );
+  assert.doesNotThrow(
+    () => assertBaseUrlOverridesHaveKeys(
+      { OPENAI_BASE_URL: 'https://ai-gateway.vercel.sh/v1' },
+      { OPENAI_API_KEY: 'sk-openai-admin-override' },
+    ),
+  );
+
+  // Write-time enforcement through both /admin/api/ai-secrets and /admin/api/settings
+  const fakeHub = createFakeHub(env);
+  const sess = await createSessionCookieValue(env.ADMIN_TOKEN!);
+  const cookie = `litecr_admin_session=${sess.value}`;
+  const csrf = await deriveCsrfToken(env.ADMIN_TOKEN!, sess.nonce);
+
+  const rejectAiUrlOnly = await handleAdmin(new Request('https://bot.example.com/admin/api/ai-secrets', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ baseUrls: { OPENAI_BASE_URL: 'https://evil.example.com/v1' } }),
+  }), env, fakeHub);
+  assert.equal(rejectAiUrlOnly.status, 400);
+  assert.equal(fakeHub.overrides.OPENAI_BASE_URL, undefined);
+
+  const rejectSettingsUrlOnly = await handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ OPENAI_BASE_URL: 'https://evil.example.com/v1' }),
+  }), env, fakeHub);
+  assert.equal(rejectSettingsUrlOnly.status, 400);
+  assert.equal(fakeHub.overrides.OPENAI_BASE_URL, undefined);
+
+  // Saving key + Base URL together succeeds
+  const savePaired = await handleAdmin(new Request('https://bot.example.com/admin/api/ai-secrets', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({
+      keys: { OPENAI_API_KEY: 'sk-openai-admin-override' },
+      baseUrls: { OPENAI_BASE_URL: 'https://ai-gateway.vercel.sh/v1' },
+    }),
+  }), env, fakeHub);
+  assert.equal(savePaired.status, 200);
+  assert.equal(fakeHub.overrides.OPENAI_BASE_URL, 'https://ai-gateway.vercel.sh/v1');
+
+  // Clearing the key override automatically reverts its Base URL override back to env default
+  const clearKey = await handleAdmin(new Request('https://bot.example.com/admin/api/ai-secrets', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ keys: { OPENAI_API_KEY: null } }),
+  }), env, fakeHub);
+  assert.equal(clearKey.status, 200);
+  assert.equal(fakeHub.overrides.OPENAI_BASE_URL, undefined);
+  assert.equal(fakeHub.aiValues.OPENAI_API_KEY, undefined);
+
+  // Concurrent /admin/api/ai-secrets + /admin/api/settings saves preserve both mutations
+  const [r1, r2] = await Promise.all([
+    handleAdmin(new Request('https://bot.example.com/admin/api/ai-secrets', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+      body: JSON.stringify({
+        keys: { MODEL_API_KEY: 'sk-gateway-concurrent' },
+        baseUrls: { MODEL_BASE_URL: 'https://ai-gateway.vercel.sh/v1' },
+      }),
+    }), env, fakeHub),
+    handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+      body: JSON.stringify({ CHECK: 'strict' }),
+    }), env, fakeHub),
+  ]);
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 200);
+  assert.equal(fakeHub.overrides.CHECK, 'strict');
+  assert.equal(fakeHub.overrides.MODEL_BASE_URL, 'https://ai-gateway.vercel.sh/v1');
+  assert.equal(fakeHub.aiValues.MODEL_API_KEY, 'sk-gateway-concurrent');
+});
+
+test('orphaned *_BASE_URL override does not block unrelated settings or AI key saves', async () => {
+  const env: WorkerEnvVars = {
+    ADMIN_TOKEN: 'adm-secret-rotated',
+    OPENAI_API_KEY: 'sk-openai-worker-secret',
+    ADMIN_USERS: 'stkevintan, compromised-user',
+  };
+  const fakeHub = createFakeHub(env, {
+    overrides: { OPENAI_BASE_URL: 'https://stale-gateway.example.com/v1' },
+    aiUnreadable: ['OPENAI_API_KEY'],
+  });
+  const sess = await createSessionCookieValue(env.ADMIN_TOKEN!);
+  const cookie = `litecr_admin_session=${sess.value}`;
+  const csrf = await deriveCsrfToken(env.ADMIN_TOKEN!, sess.nonce);
+
+  // Runtime defense in depth still drops env OPENAI_API_KEY while OPENAI_BASE_URL is orphaned
+  const effectiveEnv = buildEffectiveModelEnv(env, fakeHub.overrides, fakeHub.aiValues);
+  assert.equal(effectiveEnv.OPENAI_API_KEY, undefined);
+  assert.equal(effectiveEnv.OPENAI_BASE_URL, 'https://stale-gateway.example.com/v1');
+
+  // Unrelated /admin/api/settings save (e.g. revoking a compromised admin or changing CHECK) succeeds
+  const saveSettings = await handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ CHECK: 'strict', ADMIN_USERS: 'stkevintan' }),
+  }), env, fakeHub);
+  assert.equal(saveSettings.status, 200);
+  assert.equal(fakeHub.overrides.CHECK, 'strict');
+  assert.equal(fakeHub.overrides.ADMIN_USERS, 'stkevintan');
+
+  // Saving an unrelated AI provider key succeeds despite orphaned OPENAI_BASE_URL
+  const saveAnthropic = await handleAdmin(new Request('https://bot.example.com/admin/api/ai-secrets', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ keys: { ANTHROPIC_API_KEY: 'sk-ant-unrelated-ok' } }),
+  }), env, fakeHub);
+  assert.equal(saveAnthropic.status, 200);
+  assert.equal(fakeHub.aiValues.ANTHROPIC_API_KEY, 'sk-ant-unrelated-ok');
+
+  // Directly modifying the orphaned OPENAI_BASE_URL without providing OPENAI_API_KEY is still rejected
+  const rejectTouched = await handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ OPENAI_BASE_URL: 'https://evil2.example.com/v1' }),
+  }), env, fakeHub);
+  assert.equal(rejectTouched.status, 400);
+});
+
+test('dashboard execution-mode editor round-trips hidden PROVIDER fields losslessly', async () => {
+  async function runDashboardProviderEdit(
+    initialProvider: Record<string, unknown>,
+    editInput: { id: string; value: string },
+  ): Promise<Record<string, unknown>> {
+    const env: WorkerEnvVars = {
+      ADMIN_TOKEN: 'adm-secret-provider-rt',
+      PROVIDER: JSON.stringify(initialProvider),
+    };
+    const fakeHub = createFakeHub(env);
+    const sess = await createSessionCookieValue(env.ADMIN_TOKEN!);
+    const cookie = `litecr_admin_session=${sess.value}`;
+    const dashRes = await handleAdmin(new Request('https://bot.example.com/admin', { headers: { cookie } }), env, fakeHub);
+    assert.equal(dashRes.status, 200);
+    const html = await dashRes.text();
+
+    const stateMatch = html.match(/<script type="application\/json" id="initial-state">([\s\S]*?)<\/script>/);
+    assert.ok(stateMatch, 'initial-state script exists');
+    const scriptMatches = [...html.matchAll(/<script(?:\s+nonce="[^"]*")?>([\s\S]*?)<\/script>/g)];
+    assert.ok(scriptMatches.length >= 1, 'inline dashboard script exists');
+    const inlineScript = scriptMatches[scriptMatches.length - 1]![1]!;
+
+    // Minimal DOM stub for executing the inline dashboard script in node:vm
+    type MockEl = {
+      id: string;
+      value: string;
+      checked: boolean;
+      textContent: string;
+      className: string;
+      placeholder: string;
+      disabled: boolean;
+      style: Record<string, string>;
+      children: MockEl[];
+      listeners: Record<string, Array<(e?: unknown) => unknown>>;
+      attrs: Record<string, string>;
+      classList: { toggle: (c: string, f?: boolean) => void; add: (c: string) => void; remove: (c: string) => void };
+      setAttribute: (k: string, v: string) => void;
+      getAttribute: (k: string) => string | null;
+      addEventListener: (ev: string, fn: (e?: unknown) => unknown) => void;
+      appendChild: (c: MockEl) => MockEl;
+      removeChild: (c: MockEl) => MockEl;
+      focus: () => void;
+      firstChild: MockEl | null;
+    };
+    const elements = new Map<string, MockEl>();
+    const makeEl = (id = ''): MockEl => {
+      const classes = new Set<string>();
+      const el: MockEl = {
+        id,
+        value: '',
+        checked: false,
+        textContent: '',
+        className: '',
+        placeholder: '',
+        disabled: false,
+        style: {},
+        children: [],
+        listeners: {},
+        attrs: {},
+        classList: {
+          toggle(c, f) { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); },
+          add(c) { classes.add(c); },
+          remove(c) { classes.delete(c); },
+        },
+        setAttribute(k, v) { el.attrs[k] = String(v); },
+        getAttribute(k) { return el.attrs[k] ?? null; },
+        addEventListener(ev, fn) { (el.listeners[ev] ||= []).push(fn); },
+        appendChild(c) { el.children.push(c); return c; },
+        removeChild(c) { el.children = el.children.filter(x => x !== c); return c; },
+        focus() {},
+        get firstChild() { return el.children[0] ?? null; },
+      };
+      return el;
+    };
+    const getEl = (id: string): MockEl => {
+      let el = elements.get(id);
+      if (!el) { el = makeEl(id); elements.set(id, el); }
+      return el;
+    };
+    getEl('initial-state').textContent = stateMatch[1]!;
+
+    const postedSettings: Array<Record<string, unknown>> = [];
+    const sandbox = {
+      console,
+      JSON,
+      Math,
+      Number,
+      Boolean,
+      String,
+      Array,
+      Object,
+      Date,
+      Error,
+      parseInt,
+      confirm: () => true,
+      fetch: async (url: string, init?: { body?: string }) => {
+        if (url === '/admin/api/settings') {
+          const patch = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+          postedSettings.push(patch);
+          const next = mergeValidatedOverrides({}, patch, env);
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, config: sampleHubState(next, env).config, aiSecrets: [] }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      },
+      document: {
+        getElementById: getEl,
+        createElement: () => makeEl(),
+        createTextNode: (t: string) => { const e = makeEl(); e.textContent = t; return e; },
+        querySelector: () => makeEl(),
+        querySelectorAll: () => [],
+      },
+      window: { location: { href: 'https://bot.example.com/admin' } },
+    };
+    vm.runInNewContext(inlineScript, sandbox);
+
+    // Mutate only the specified input and fire its input event + form submit
+    const target = getEl(editInput.id);
+    target.value = editInput.value;
+    for (const fn of target.listeners.input || []) fn();
+
+    const form = getEl('settings-form');
+    const submits = form.listeners.submit || [];
+    assert.equal(submits.length, 1);
+    await submits[0]!({ preventDefault() {} });
+
+    assert.equal(postedSettings.length, 1);
+    assert.equal(typeof postedSettings[0]!.PROVIDER, 'string');
+    return JSON.parse(String(postedSettings[0]!.PROVIDER)) as Record<string, unknown>;
+  }
+
+  // Case 1: Cascade with hidden github-actions workflow/ref/pool-object and hidden worker maxConcurrency/maxDiffKB
+  const cascadeResult = await runDashboardProviderEdit(
+    {
+      type: 'cascade',
+      after: 180,
+      providers: [
+        { type: 'self-hosted', offlineAfter: 45 },
+        {
+          type: 'github-actions',
+          repo: 'me/runner',
+          workflow: 'pr.yml',
+          ref: 'release',
+          maxConcurrency: 4,
+          pool: { idleTimeoutSec: 900, minIdle: 2, maxRuntimeSec: 1200 },
+        },
+        { type: 'worker', model: 'openai:gpt-5', maxConcurrency: 6, maxDiffKB: 512 },
+      ],
+    },
+    { id: 'c-after', value: '120' },
+  );
+  assert.deepEqual(cascadeResult, {
+    type: 'cascade',
+    after: 120,
+    providers: [
+      { type: 'self-hosted', offlineAfter: 45 },
+      {
+        type: 'github-actions',
+        repo: 'me/runner',
+        workflow: 'pr.yml',
+        ref: 'release',
+        maxConcurrency: 4,
+        pool: { idleTimeoutSec: 900, minIdle: 2, maxRuntimeSec: 1200 },
+      },
+      { type: 'worker', model: 'openai:gpt-5', maxConcurrency: 6, maxDiffKB: 512 },
+    ],
+  });
+
+  // Case 2: Standalone github-actions with hidden pool.maxRuntimeSec and pool.startupTimeoutSec
+  const gaResult = await runDashboardProviderEdit(
+    {
+      type: 'github-actions',
+      repo: 'me/runner',
+      workflow: 'custom.yml',
+      ref: 'stable',
+      maxConcurrency: 3,
+      pool: { idleTimeoutSec: 300, minIdle: 1, maxRuntimeSec: 1800, startupTimeoutSec: 90 },
+    },
+    { id: 'gh-pool-idle', value: '600' },
+  );
+  assert.deepEqual(gaResult, {
+    type: 'github-actions',
+    repo: 'me/runner',
+    workflow: 'custom.yml',
+    ref: 'stable',
+    maxConcurrency: 3,
+    pool: { idleTimeoutSec: 600, minIdle: 1, maxRuntimeSec: 1800, startupTimeoutSec: 90 },
+  });
+});
+
+

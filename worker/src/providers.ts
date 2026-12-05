@@ -1,4 +1,4 @@
-import { modelKeys } from './llm.ts';
+import { modelKeys, type ModelEnv } from './llm.ts';
 import type { WorkerEnvVars } from './util.ts';
 // Review providers. Each one answers an offer of a pending task with
 //   'assigned'     it took the task (the hub has marked it assigned to this provider)
@@ -40,6 +40,7 @@ export interface GitHubActionsPoolConfig {
 
 export interface ProviderHub<TTask extends SchedulableTask = SchedulableTask, TRunner = unknown> {
   env: WorkerEnvVars;
+  modelEnv?(): ModelEnv;
   freeRunner(group?: string): TRunner | null;
   runnerCount(group?: string): number;
   lastRunnerSeen(): number;
@@ -263,7 +264,8 @@ export class InWorker<TTask extends SchedulableTask = SchedulableTask, TRunner =
 
   async offer(task: TTask): Promise<OfferOutcome> {
     if (!this.accepts(task)) return 'unavailable';
-    if (!modelKeys(this.model, this.hub.env)) return 'unavailable';
+    const mEnv = this.hub.modelEnv ? this.hub.modelEnv() : this.hub.env;
+    if (!modelKeys(this.model, mEnv)) return 'unavailable';
     if (this.hub.inflight(this.path) >= this.max) return 'wait';
     await this.hub.reviewInWorker(task, this.path, this as unknown as InWorker);
     return 'assigned';

@@ -1,7 +1,7 @@
 // Worker entry: GitHub App webhooks in, runners' WebSockets and task API, cron reconciliation.
 import { hmacHex, safeEqual, settings, type WorkerEnvVars } from './util.ts';
 import { handleSetup, isSetupEnabled } from './setup.ts';
-import { handleAdmin, isAdminEnabled } from './admin.ts';
+import { canRouteAdmin, handleAdmin } from './admin.ts';
 import { eventTask, type GitHubWebhookPayload, type WebhookTask } from './events.ts';
 export { eventTask, type GitHubWebhookPayload, type WebhookTask } from './events.ts';
 export { Hub, type WorkerEnv } from './hub.ts';
@@ -34,7 +34,7 @@ export default {
     }
     if ((p === '/status' || p === '/reconcile') && bearer(req, env)) return hub(env).fetch('https://hub' + p, { method: 'POST' });
     if ((p === '/setup' || p === '/setup/callback') && isSetupEnabled(env)) return handleSetup(req, env);
-    if ((p === '/admin' || p.startsWith('/admin/')) && isAdminEnabled(env)) return handleAdmin(req, env, hub(env));
+    if ((p === '/admin' || p.startsWith('/admin/')) && canRouteAdmin(env)) return handleAdmin(req, env, hub(env));
     if (p === '/' && req.method === 'GET') return new Response('ok');
     return new Response('not found', { status: 404 });
   },
